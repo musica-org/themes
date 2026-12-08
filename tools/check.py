@@ -5,11 +5,16 @@
     python3 tools/check.py entries/foo.json     # check some
     python3 tools/check.py --index site/index.json   # check all, then write the index
 
-For each entry: the fields and their format, then the download: it must be
-the zip the entry describes (same sha256), small enough, safe to unpack (no
-absolute paths, no "..", no links), laid out as Musica installs it, and saying
-the same things as the entry (id, version, permissions, …). Python 3.9+, no
-packages needed.
+An entry's files are either here, in <kind>/<id>/ (the folder as it's
+dropped into Musica), or a zip somewhere else (its "download" and "sha256").
+Files here are packed into a zip, the same bytes every time, which --index
+writes next to the index and the entry then points at.
+
+For each entry: the fields and their format, then the zip: it must be the one
+the entry describes (same sha256), small enough, safe to unpack (no absolute
+paths, no "..", no links), laid out as Musica installs it, and saying the same
+things as the entry (id, version, permissions, …). Python 3.9+, no packages
+needed.
 """
 import argparse
 import hashlib
@@ -24,6 +29,8 @@ import zipfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 KIND = json.loads((ROOT / "catalog.json").read_text())["kind"]  # "plugins" or "themes"
+HOSTED = ROOT / KIND  # <kind>/<id>/: entries whose files are here
+PAGES = f"https://musica-org.github.io/{KIND}/"  # where the index and the zips are published
 
 MAX_DOWNLOAD = {"plugins": 5, "themes": 20}[KIND] * 1024 * 1024
 MAX_UNPACKED = 4 * MAX_DOWNLOAD
@@ -56,7 +63,7 @@ if KIND == "plugins":
                              "a list of network, library, audio")
 
 
-def fields(entry, path):
+def fields(entry, path, hosted):
     errors = []
     if not isinstance(entry, dict):
         return ["isn't a JSON object"]
@@ -64,7 +71,10 @@ def fields(entry, path):
         if key not in FIELDS:
             errors.append(f"unknown key {key!r}")
     for key, (required, ok, what) in FIELDS.items():
-        if key not in entry:
+        if hosted and key in ("download", "sha256"):
+            if key in entry:
+                errors.append(f"{key!r} is filled in when it's published: its files are in {KIND}/{path.stem}/")
+        elif key not in entry:
             if required:
                 errors.append(f"{key!r} is missing")
         elif not ok(entry[key]):
@@ -80,6 +90,33 @@ def download(url):
         data = response.read(MAX_DOWNLOAD + 1)
     if len(data) > MAX_DOWNLOAD:
         raise ValueError(f"the download is over {MAX_DOWNLOAD // (1024 * 1024)} MB")
+    return data
+
+
+def pack(folder, entry_id):
+    """The folder as a zip, its files under <id>/: in name order, with a fixed
+    date and mode, so the same files always make the same zip (and sha256)."""
+    out, total = io.BytesIO(), 0
+    with zipfile.ZipFile(out, "w") as archive:
+        for path in sorted(folder.rglob("*"), key=lambda p: p.relative_to(folder).as_posix()):
+            name = path.relative_to(folder).as_posix()
+            if any(part.startswith(".") for part in name.split("/")):
+                raise ValueError(f"{name!r} is hidden: leave it out of {KIND}/{entry_id}/")
+            if path.is_symlink():
+                raise ValueError(f"{name!r} is a link: put the file itself there")
+            if path.is_dir():
+                continue
+            data = path.read_bytes()
+            total += len(data)
+            if total > MAX_UNPACKED:
+                raise ValueError(f"its files are over {MAX_UNPACKED // (1024 * 1024)} MB")
+            info = zipfile.ZipInfo(f"{entry_id}/{name}", date_time=(1980, 1, 1, 0, 0, 0))
+            info.external_attr = 0o644 << 16
+            info.compress_type = zipfile.ZIP_DEFLATED
+            archive.writestr(info, data, compresslevel=9)
+    data = out.getvalue()
+    if len(data) > MAX_DOWNLOAD:
+        raise ValueError(f"its zip is over {MAX_DOWNLOAD // (1024 * 1024)} MB")
     return data
 
 
@@ -155,22 +192,29 @@ def check_theme(entry, files, catalog_ids):
 
 
 def check(path, catalog_ids, offline=False):
+    """The entry, what's wrong with it, and its zip when its files are here."""
     try:
         entry = json.loads(path.read_text(encoding="utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as e:
-        return None, [f"isn't valid JSON: {e}"]
-    errors = fields(entry, path)
-    if errors or offline:
-        return entry, errors
+        return None, [f"isn't valid JSON: {e}"], None
+    folder = HOSTED / path.stem
+    hosted = folder.is_dir()
+    errors = fields(entry, path, hosted)
+    if errors or (offline and not hosted):
+        return entry, errors, None
+    data = None
     try:
-        data = download(entry["download"])
-        if hashlib.sha256(data).hexdigest() != entry["sha256"]:
-            return entry, [f"the download's sha256 is {hashlib.sha256(data).hexdigest()}, not the entry's"]
+        if hosted:
+            data = pack(folder, entry["id"])
+        else:
+            data = download(entry["download"])
+            if hashlib.sha256(data).hexdigest() != entry["sha256"]:
+                return entry, [f"the download's sha256 is {hashlib.sha256(data).hexdigest()}, not the entry's"], None
         files = unpack(data)
         errors = check_plugin(entry, files) if KIND == "plugins" else check_theme(entry, files, catalog_ids)
     except (OSError, ValueError, zipfile.BadZipFile) as e:
-        errors = [f"the download: {e}"]
-    return entry, errors
+        errors = [f"{KIND}/{path.stem}/: {e}" if hosted else f"the download: {e}"]
+    return entry, errors, data if hosted else None
 
 
 def main():
@@ -183,9 +227,14 @@ def main():
     all_paths = sorted((ROOT / "entries").glob("*.json"))
     catalog_ids = {p.stem for p in all_paths}
     paths = args.entries if args.entries and not args.index else all_paths
-    entries, failed = [], 0
+    entries, zips, failed, orphans = [], {}, 0, 0
+    if not args.entries or args.index:  # folders without an entry
+        for folder in sorted(HOSTED.iterdir()) if HOSTED.is_dir() else []:
+            if folder.name not in catalog_ids:
+                orphans += 1
+                print(f"{KIND}/{folder.name}/: there's no entries/{folder.name}.json for it")
     for path in paths:
-        entry, errors = check(path.resolve(), catalog_ids, args.offline)
+        entry, errors, data = check(path.resolve(), catalog_ids, args.offline)
         name = path.name
         if errors:
             failed += 1
@@ -193,15 +242,24 @@ def main():
                 print(f"{name}: {error}")
         else:
             print(f"{name}: ok")
+            if data is not None:
+                # Files here: the index points at their zip, published beside it.
+                zip_name = f"zips/{entry['id']}-{entry['version']}.zip"
+                entry["download"] = PAGES + zip_name
+                entry["sha256"] = hashlib.sha256(data).hexdigest()
+                zips[zip_name] = data
             entries.append(entry)
-    if failed:
-        print(f"{failed} of {len(paths)} entries have problems")
+    if failed or orphans:
+        print(f"{failed} of {len(paths)} entries have problems" + (f", {orphans} folders have no entry" if orphans else ""))
         return 1
     if args.index:
         args.index.parent.mkdir(parents=True, exist_ok=True)
         entries.sort(key=lambda e: e["name"].lower())
         index = {"format": 1, "kind": KIND, "entries": entries}
         args.index.write_text(json.dumps(index, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+        for zip_name, data in zips.items():
+            (args.index.parent / zip_name).parent.mkdir(parents=True, exist_ok=True)
+            (args.index.parent / zip_name).write_bytes(data)
         print(f"{args.index}: {len(entries)} {KIND}")
     return 0
 
