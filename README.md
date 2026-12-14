@@ -16,7 +16,9 @@ install it by hand.
 - On every change, CI checks the entries (`tools/check.py`) and publishes
   them as one `index.json` on GitHub Pages:
   `https://musica-org.github.io/themes/index.json`. That's what Musica reads.
-  It's fetched only when you open the browse page, never in the background.
+  It's fetched when you open the browse page, and in the background when
+  Musica starts and every 30 minutes, to tell you when a theme you installed
+  has an update. Options › updates in Musica turns the background checks off.
 
 ## Adding your theme
 1. Publish the theme as a `.zip` in a release of your repository (see
