@@ -1,10 +1,9 @@
 # Musica themes
 
-The catalog of themes for [Musica](https://github.com/musica-org/musica): what Musica will show when you browse for themes.
+The catalog of themes for [Musica](https://github.com/musica-org/musica): what Musica shows when you browse for themes.
 
-**Status:** the catalog is open for entries; browsing and installing from
-inside Musica is coming. Until then, each entry's `homepage` says how to
-install it by hand.
+**Status:** the catalog is open for entries. Browse and install them from
+inside Musica (0.4.0 or newer): Options › themes › **get new themes**.
 
 ## How it works
 - Each theme lives in its author's own repository and is published there as
